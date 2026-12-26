@@ -1,0 +1,71 @@
+name: Build UCS Kernel Image
+
+# Builds the UCS kernel disk image from a given UCS-kernel commit
+# (default: main). The workflow checks out UCS-kernel at the requested
+# ref, clones its sibling repos (moonshine, UCShell, Kadaver, pkgman,
+# Bash-UCS), builds the Bash payload, stages it into disk/bin/bash,
+# then runs `make -C <UCS-kernel>` and the automated boot tests.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "UCS-kernel commit (branch, tag, or SHA)"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      # Checkout UCS-kernel at the requested ref.
+      - name: Checkout UCS-kernel at kernel_ref
+        uses: actions/checkout@v4
+        with:
+          repository: OpenSoft-Foundation/UCS-kernel
+          ref: ${{ inputs.kernel_ref || 'main' }}
+          path: ws/UCS-kernel
+
+      # Install the toolchain bits needed to build the kernel and Bash.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc python3 curl wget git tar xz-utils patch qemu-system-x86
+
+      # Clone sibling repositories next to UCS-kernel.
+      - name: Clone sibling repositories
+        run: |
+          for repo in moonshine UCShell Kadaver pkgman Bash-UCS; do
+            git clone --depth 1 https://github.com/OpenSoft-Foundation/$repo.git ws/$repo
+          done
+
+      # Build the static non-PIE x86_64 ET_EXEC bash payload (Bash-UCS).
+      - name: Build Bash-UCS payload
+        run: |
+          cd ws/Bash-UCS && ./scripts/build-bash.sh
+
+      # Stage the bash binary into the kernel's disk tree.
+      - name: Put bash binary in disk/bin/bash
+        run: |
+          cp ws/Bash-UCS/build/bash ws/UCS-kernel/disk/bin/bash
+
+      # Build the kernel image (../Builds/ucs.img relative to ws/UCS-kernel).
+      - name: Build UCS kernel image
+        run: make -C ws/UCS-kernel
+
+      # Run the automated boot / shell / memory / ring-3 / PS/2 tests.
+      - name: Run boot smoke tests
+        run: |
+          version="unstable-$(git -C ws/UCS-kernel rev-parse --short HEAD)"
+          python3 ws/UCS-kernel/tools/test_boot.py ws/Builds/ucs.img --expected-version "$version"
+
+      # Upload the built image as a GitHub artifact.
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucs-kernel-image
+          path: ws/Builds/ucs.img
